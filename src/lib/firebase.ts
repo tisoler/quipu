@@ -13,4 +13,5 @@ const firebaseConfig = {
 
 export const app = initializeApp(firebaseConfig);
 export const auth = getAuth(app);
+auth.languageCode = 'es';
 export const googleProvider = new GoogleAuthProvider();

@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import {
   signInWithEmailAndPassword,
@@ -6,16 +6,44 @@ import {
   sendEmailVerification,
   sendPasswordResetEmail,
   signInWithPopup,
+  signOut,
+  type User,
 } from 'firebase/auth'
 import { Mail, Lock, Loader2, AlertCircle, CheckCircle2 } from 'lucide-react'
 import { auth, googleProvider } from '../lib/firebase'
 import LogoSvg from '../components/Logo'
 import ThemeToggle from '../components/ThemeToggle'
+import { mensajeAuthError } from '../lib/authErrors'
 
 const inputClass =
   'w-full pl-10 pr-3 py-2.5 text-sm rounded-lg border border-gray-300 dark:border-gray-600 ' +
   'bg-white dark:bg-gray-800 text-gray-900 dark:text-white placeholder-gray-400 dark:placeholder-gray-500 ' +
   'outline-none transition-all focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20'
+
+const RESEND_COOLDOWN_SECONDS = 60
+
+/**
+ * Envía el correo de verificación intentando que el link vuelva al login.
+ * Si el dominio actual no está autorizado como continue URL, reintenta sin URL
+ * para no dejar de enviar el correo.
+ */
+async function enviarVerificacion(user: User) {
+  const url = `${window.location.origin}/login`
+  try {
+    await sendEmailVerification(user, { url })
+  } catch (err) {
+    const code = (err as { code?: string })?.code
+    if (
+      code === 'auth/unauthorized-continue-uri' ||
+      code === 'auth/invalid-continue-uri' ||
+      code === 'auth/missing-continue-uri'
+    ) {
+      await sendEmailVerification(user)
+      return
+    }
+    throw err
+  }
+}
 
 export default function Login() {
   const [email, setEmail] = useState('')
@@ -23,11 +51,21 @@ export default function Login() {
   const [error, setError] = useState('')
   const [successMsg, setSuccessMsg] = useState('')
   const [loading, setLoading] = useState(false)
+  const [needsVerification, setNeedsVerification] = useState(false)
+  const [cooldown, setCooldown] = useState(0)
 
   // Modos de vista: 'login', 'register', 'reset'
   const [viewMode, setViewMode] = useState<'login' | 'register' | 'reset'>('login')
 
   const navigate = useNavigate()
+
+  useEffect(() => {
+    if (cooldown <= 0) return
+    const timer = window.setInterval(() => {
+      setCooldown((current) => Math.max(0, current - 1))
+    }, 1000)
+    return () => window.clearInterval(timer)
+  }, [cooldown])
 
   const handleEmailAuth = async (e: React.FormEvent) => {
     e.preventDefault()
@@ -38,22 +76,72 @@ export default function Login() {
     try {
       if (viewMode === 'register') {
         const cred = await createUserWithEmailAndPassword(auth, email, password)
-        await sendEmailVerification(cred.user)
-        setSuccessMsg('Registro exitoso. Se ha enviado un email de verificación.')
+
+        // El envío del correo se maneja aparte: la cuenta ya quedó creada y
+        // no queremos reportar un fallo de alta si lo único que falló fue el mail.
+        let mailEnviado = true
+        try {
+          await enviarVerificacion(cred.user)
+        } catch (mailErr) {
+          mailEnviado = false
+          console.error('[auth] No se pudo enviar el mail de verificación:', mailErr)
+        }
+
+        await signOut(auth)
+        setNeedsVerification(false)
+        setCooldown(0)
         setViewMode('login')
+        if (mailEnviado) {
+          setSuccessMsg(
+            'Registro exitoso. Se ha enviado un email de verificación. Revisá también la carpeta de spam.',
+          )
+        } else {
+          setError(
+            'Cuenta creada, pero no pudimos enviar el correo de verificación. Iniciá sesión para reenviarlo.',
+          )
+        }
       } else if (viewMode === 'login') {
-        await signInWithEmailAndPassword(auth, email, password)
+        const cred = await signInWithEmailAndPassword(auth, email, password)
+        if (!cred.user.emailVerified) {
+          await signOut(auth)
+          setNeedsVerification(true)
+          setError('Tu cuenta todavía no está activada. Revisá tu correo electrónico (también la carpeta de spam).')
+          return
+        }
         navigate('/')
       } else if (viewMode === 'reset') {
         await sendPasswordResetEmail(auth, email)
-        setSuccessMsg('Email de recuperación enviado. Revisa tu bandeja de entrada.')
+        setSuccessMsg('Email de recuperación enviado. Revisá tu bandeja de entrada.')
         setViewMode('login')
       }
     } catch (err: any) {
-      if (err.code === 'auth/user-not-found') setError('Usuario no encontrado.')
-      else if (err.code === 'auth/wrong-password') setError('Contraseña incorrecta.')
-      else if (err.code === 'auth/email-already-in-use') setError('El email ya está registrado.')
-      else setError(err.message || 'Ocurrió un error.')
+      const msg = mensajeAuthError(err)
+      if (msg) setError(msg)
+    } finally {
+      setLoading(false)
+    }
+  }
+
+  const reenviarVerificacion = async () => {
+    if (loading || cooldown > 0) return
+    setError('')
+    setSuccessMsg('')
+    setLoading(true)
+    try {
+      // El login desloguea las cuentas no verificadas, así que hay que
+      // autenticarla de nuevo con la contraseña para poder reenviar el correo.
+      const cred = await signInWithEmailAndPassword(auth, email, password)
+      await enviarVerificacion(cred.user)
+      await signOut(auth)
+      setNeedsVerification(true)
+      setSuccessMsg('Te reenviamos el correo de verificación. Revisá también la carpeta de spam.')
+      setCooldown(RESEND_COOLDOWN_SECONDS)
+    } catch (err: any) {
+      const code = (err as { code?: string })?.code
+      console.error('[auth] Error al reenviar verificación:', code || 'sin código', err)
+      const msg = mensajeAuthError(err)
+      if (msg) setError(msg)
+      if (code === 'auth/too-many-requests') setCooldown(RESEND_COOLDOWN_SECONDS)
     } finally {
       setLoading(false)
     }
@@ -66,7 +154,8 @@ export default function Login() {
       await signInWithPopup(auth, googleProvider)
       navigate('/')
     } catch (err: any) {
-      setError(err.message || 'Error al iniciar sesión con Google')
+      const msg = mensajeAuthError(err)
+      if (msg) setError(msg)
     } finally {
       setLoading(false)
     }
@@ -76,6 +165,8 @@ export default function Login() {
     setViewMode(mode)
     setError('')
     setSuccessMsg('')
+    setNeedsVerification(false)
+    setCooldown(0)
   }
 
   return (
@@ -125,6 +216,28 @@ export default function Login() {
                 <span>{successMsg}</span>
               </div>
             )}
+            {needsVerification && viewMode === 'login' && (
+              <button
+                type="button"
+                onClick={() => void reenviarVerificacion()}
+                disabled={loading || cooldown > 0}
+                className="w-full flex items-center justify-center gap-2 py-2.5 px-4 mb-4 rounded-lg border border-blue-300 dark:border-blue-700 bg-blue-50 dark:bg-blue-900/20 text-blue-700 dark:text-blue-300 text-sm font-medium hover:bg-blue-100 dark:hover:bg-blue-900/40 transition-colors disabled:opacity-60 disabled:cursor-not-allowed"
+              >
+                {loading ? (
+                  <>
+                    <Loader2 size={15} className="animate-spin" />
+                    Reenviando...
+                  </>
+                ) : cooldown > 0 ? (
+                  <>Reenviar en {cooldown}s</>
+                ) : (
+                  <>
+                    <Mail size={15} />
+                    Reenviar correo de verificación
+                  </>
+                )}
+              </button>
+            )}
 
             <form className="space-y-4" onSubmit={handleEmailAuth}>
               <div>
@@ -142,7 +255,11 @@ export default function Login() {
                     className={inputClass}
                     placeholder="nombre@empresa.com"
                     value={email}
-                    onChange={(e) => setEmail(e.target.value)}
+                    onChange={(e) => {
+                      setEmail(e.target.value)
+                      setNeedsVerification(false)
+                      setCooldown(0)
+                    }}
                   />
                 </div>
               </div>
